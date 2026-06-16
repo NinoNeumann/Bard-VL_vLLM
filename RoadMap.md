@@ -99,10 +99,91 @@ Known gaps:
 - EOS handling needs validation with real checkpoints.
 - Logprobs for diffusion commit steps are not implemented yet.
 - Penalty sampling is intentionally ignored for the diffusion path.
+- Continuous batching is not complete yet. Bard-VL is wired into vLLM's
+  diffusion/spec-token lifecycle, but it still needs per-request phase tracking
+  and exact attention/KV semantics before it can claim DiffusionGemma-style
+  production continuous batching.
 - Runtime loading has not been verified locally because the current Python
   environment does not have `torch` installed.
 
+## DiffusionGemma Feature Parity Status
+
+The Bard-VL integration follows the same broad architecture described by
+DiffusionGemma's vLLM integration:
+
+- model registry entry
+- local HF config support
+- vLLM v1 runner
+- `ModelState`
+- custom diffusion sampler
+- spec-token canvas scheduling
+- denoise steps with `num_sampled=0`
+- commit steps that emit a full canvas/block
+
+Current parity status:
+
+| Capability | Bard-VL Status |
+| --- | --- |
+| Native vLLM model registry loading | Initial support added |
+| Local config and `model_type` handling | Initial support added |
+| vLLM v1 model runner path | Initial support added |
+| Spec-token canvas scheduling | Initial support added |
+| ModelState lifecycle hooks | Initial support added |
+| Custom diffusion sampler | Initial support added |
+| Block/canvas denoising | Initial support added |
+| Continuous batching | Not complete |
+| Per-request phase tracking | Not complete |
+| Mixed prefill/denoise/commit attention | Not complete |
+| Exact Bard-VL block attention mask | Not complete |
+| Clean-forward KV cache update semantics | Not complete |
+| Real checkpoint GPU validation | Not complete |
+
+### Continuous Batching Gap
+
+DiffusionGemma can mix requests in different phases in one scheduler/model
+runner lifecycle. For example, one request can be in prefill, another in
+denoise, and another in commit, while vLLM continues batching work efficiently.
+
+The current Bard-VL implementation only has the entry structure needed for this:
+it uses vLLM's diffusion/spec-token path and a model-specific sampler. It does
+not yet have full DiffusionGemma-style continuous batching because:
+
+- `BardVLModelState.prepare_attn()` still uses a coarse non-causal setting when
+  draft tokens are present.
+- Request phase is not yet represented as a precise prefill/denoise/commit
+  state machine.
+- Commit steps do not yet fully reproduce Bard-VL's HF clean-forward behavior
+  for KV cache updates.
+- Denoise steps do not yet apply Bard-VL's exact block attention mask.
+- Mixed batches with simultaneous prefill, denoise, and commit requests have
+  not been tested.
+
+To claim continuous batching support, Bard-VL must support a batch where each
+request can independently be in one of these phases:
+
+- prefill: causal prompt processing and KV write
+- denoise: block/canvas update with Bard-VL block attention semantics
+- commit: finalized block emission and clean-forward KV update
+
 ## Pending Implementation Tasks
+
+### Lifecycle and Continuous Batching
+
+- Add an explicit per-request phase state:
+  - prefill
+  - denoise
+  - commit
+- Update `BardVLModelState.prepare_attn()` to build per-request attention
+  behavior from that phase state instead of using a coarse batch-level rule.
+- Ensure prefill requests remain causal even when other requests in the same
+  batch are denoising.
+- Ensure denoise requests can run non-causal/block attention without writing
+  incorrect KV cache entries.
+- Ensure commit requests emit the finalized block and then perform the
+  clean-forward KV update required by Bard-VL.
+- Confirm that `num_sampled=0` denoise steps and full-block commit steps keep
+  vLLM scheduler placeholders, output accounting, and request termination
+  correct.
 
 ### Attention Semantics
 
@@ -111,6 +192,10 @@ Known gaps:
   per-request causal/non-causal flags.
 - Implement exact block-level attention constraints if required.
 - Verify prompt prefill and clean-forward KV update semantics.
+- Add tests for mixed-phase attention:
+  - prefill + denoise
+  - denoise + commit
+  - prefill + denoise + commit
 
 ### Diffusion Sampler
 
@@ -119,6 +204,10 @@ Known gaps:
 - Add optional support for `horizon_size`.
 - Add logprob stashing/commit support similar to DiffusionGemma if needed.
 - Confirm temperature/top-k/top-p parity with Bard-VL's original sampler.
+- Make sure short final blocks work when `max_tokens` is not divisible by
+  `canvas_length`.
+- Validate that request output accounting matches committed tokens, not
+  denoising iterations.
 
 ### Configuration
 
@@ -182,6 +271,14 @@ Run with a GPU environment:
 - Run video understanding generation.
 - Compare a small set of outputs against Bard-VL HF `generate()`.
 - Test B8/B16/B32 variants with matching `canvas_length`.
+- Test continuous batching with mixed request phases:
+  - one request in prefill
+  - one request in denoise
+  - one request in commit
+- Verify that adding new requests while existing requests are denoising does
+  not corrupt outputs or KV cache state.
+- Verify that long prompts spanning multiple chunks remain causal during all
+  prefill chunks.
 
 ### Performance and Stability Tests
 
@@ -191,6 +288,10 @@ Run with a GPU environment:
 - Validate CUDA graph behavior, or document if eager mode is required.
 - Measure tokens committed per denoising step.
 - Check memory use for different `max_num_seqs` and `canvas_length` values.
+- Measure throughput under continuous batching once mixed-phase lifecycle is
+  implemented.
+- Track denoising steps per committed block and committed tokens per denoising
+  step, similar to DiffusionGemma metrics.
 
 ## Upload / Repository Tasks
 
@@ -219,4 +320,3 @@ Expected modified or new files:
 - `vllm/transformers_utils/config.py`
 - `vllm/transformers_utils/configs/__init__.py`
 - `vllm/transformers_utils/configs/bard_vl.py`
-
